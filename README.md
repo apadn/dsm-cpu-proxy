@@ -49,6 +49,16 @@ sudo ./repair.sh
 python3 /usr/sbin/dsm_cpu_proxy.py --once
 ```
 
+## 测试
+
+```bash
+python3 tests/test_framing.py
+```
+
+用假上游造各类响应，经代理转发后检查耗时与完整性，覆盖：keep-alive 不关连接、
+chunked 且标记跨块、无长度信息、上游提前断开、40MB 大响应、非 HTTP 响应、
+204、空响应、跨 256KB 的改写。
+
 ## 行为边界
 
 | 项 | 约束 |
@@ -57,7 +67,8 @@ python3 /usr/sbin/dsm_cpu_proxy.py --once
 | 请求内容 | 原样转发，不解析、不记录、不落盘 |
 | 出站连接 | 无，unit 中 `RestrictAddressFamilies=AF_UNIX` |
 | 外部命令 | 无，仅用标准库 |
-| 响应上限 | 超过 32MB 放弃改写直接透传 |
+| 响应上限 | 超过 32MB 放弃改写，直接透传 |
+| 大响应 | 前 256KB 内无目标字段即转流式透传，不缓冲整个响应 |
 | 异常处理 | 任何解析失败降级为原样透传 |
 
 导入模块：`argparse errno grp os re signal socket sys threading time`。
@@ -68,5 +79,7 @@ python3 /usr/sbin/dsm_cpu_proxy.py --once
 - 群晖的 systemd 是 219，`ProtectSystem=strict`、`ReadWritePaths`、`RestrictRealtime` 会被静默忽略，unit 里用的是 219 支持的写法。
 - 收尾必须先 `shutdown` 再 `close`。转发请求的线程阻塞在 `client.recv()` 上，Python 的 `close()` 不会打断其他线程的阻塞读，socket 不释放就不发 FIN，nginx 会一直等上游关闭，表现为每个请求卡到超时、整页打不开。
 - 读响应要按 `Content-Length` / `chunked` 判定结尾，不能读到 EOF 为止。上游保持连接时，等 EOF 会把请求拖到超时。
+- `chunked` 响应必须先解块再找标记。标记可能正好跨在两个 chunk 中间，直接在原始 chunked 字节里搜会漏掉，导致改写无声失效。
+- 大响应只在前 256KB 内探测标记，超出即透传。DSM 需要改写的接口响应只有几百字节，不受影响；若将来某接口的该字段出现在 256KB 之后，需要调大 `PEEK_BYTES`。
 - `/run` 是 tmpfs，重启后 socket 需重建，unit 里用 `Before=nginx.service` 保证代理先于 nginx 启动。
 - 会阻挡所有 DSM 网页 API 请求，服务异常时界面返回 502，可用 SSH 执行卸载脚本恢复。

@@ -46,6 +46,8 @@ DEFAULT_UPSTREAM = "/run/synoscgi.sock"
 UPSTREAM_PATH = DEFAULT_UPSTREAM   # 运行时由 main() 覆盖
 
 MAX_RESPONSE = 32 * 1024 * 1024   # 响应超过 32MB 就放弃改写，直接透传
+PEEK_BYTES = 256 * 1024           # 大响应探测窗口：窗口内没有目标字段就转透传
+MARKER = b'"cpu_clock_speed"'     # 只改写含该字段的响应
 RECV_TIMEOUT = 60                 # 单个连接读超时（秒）
 SOCK_GROUP = "http"               # socket 属组（nginx worker 用户）
 
@@ -225,7 +227,7 @@ def snapshot():
 
 def rewrite_body(body):
     """只改那几个字段。返回 (新 body, 是否改过)。"""
-    if b'"cpu_clock_speed"' not in body:
+    if MARKER not in body:
         return body, False
 
     temp, info = snapshot()
@@ -268,12 +270,10 @@ def rewrite_response(resp):
             return resp
         head = resp[:i + 4]
         body = resp[i + 4:]
-
-        new_body, changed = rewrite_body(body)
-        if not changed:
-            return resp
-
         low = head.lower()
+
+        # chunked 必须先解块再找标记。标记可能跨 chunk 边界，
+        # 直接在原始 chunked 字节里搜会漏掉。
         if b"transfer-encoding: chunked" in low:
             raw = dechunk(body)
             if raw is None:
@@ -282,6 +282,10 @@ def rewrite_response(resp):
             if not changed:
                 return resp
             return head + enchunk(new_body)
+
+        new_body, changed = rewrite_body(body)
+        if not changed:
+            return resp
 
         if b"content-length:" in low:
             head = re.sub(rb"(?i)content-length:\s*\d+",
@@ -322,7 +326,12 @@ def read_full_response(upstream, limit):
     拖到超时，nginx worker 会全部堵住。所以这里按 Content-Length /
     chunked 判断边界，读完即返回。
 
-    返回 (payload, complete)。complete=False 表示上游提前关闭或无长度信息。
+    大响应另作处理：如果读过 PEEK_BYTES 还没出现目标字段，说明这不是需要
+    改写的接口（文件下载等），直接返回 complete=False 由上层边读边透传，
+    避免为几十 MB 的下载在每个连接上缓冲 32MB。
+
+    返回 (payload, complete)。complete=False 表示上游提前关闭、超限，
+    或是大响应放弃了改写。
     """
     buf = b""
     while b"\r\n\r\n" not in buf:
@@ -336,6 +345,19 @@ def read_full_response(upstream, limit):
     i = buf.find(b"\r\n\r\n") + 4
     head, body = buf[:i], buf[i:]
     low = head.lower()
+    hlen = len(head)
+
+    chunked = b"transfer-encoding: chunked" in low
+    m = re.search(rb"(?i)content-length:\s*(\d+)", head)
+    need = int(m.group(1)) if m else None
+
+    def give_up():
+        """大响应且前 PEEK_BYTES 内没有目标字段 -> 放弃改写。"""
+        if len(body) < PEEK_BYTES:
+            return False
+        if MARKER in head or MARKER in body:
+            return False
+        return need is None or need > PEEK_BYTES
 
     def more():
         nonlocal body
@@ -345,29 +367,33 @@ def read_full_response(upstream, limit):
         body += data
         return True
 
-    if b"transfer-encoding: chunked" in low:
+    if chunked:
         while not body.endswith(b"0\r\n\r\n"):
+            if give_up():
+                return head + body, False
             if not more():
                 return head + body, False
-            if len(head) + len(body) > limit:
+            if hlen + len(body) > limit:
                 return head + body, False
         return head + body, True
 
-    m = re.search(rb"(?i)content-length:\s*(\d+)", head)
-    if m:
-        need = int(m.group(1))
+    if need is not None:
         while len(body) < need:
+            if give_up():
+                return head + body, False
             if not more():
                 return head + body, False
-            if len(head) + len(body) > limit:
+            if hlen + len(body) > limit:
                 return head + body, False
         return head + body, True
 
     # 无长度信息：只能读到 EOF
     while True:
+        if give_up():
+            return head + body, False
         if not more():
             return head + body, True
-        if len(head) + len(body) > limit:
+        if hlen + len(body) > limit:
             return head + body, False
 
 
