@@ -66,5 +66,7 @@ python3 /usr/sbin/dsm_cpu_proxy.py --once
 
 - 备份文件名不要用 `nginx.conf.bak`。使用 RR 引导时，其 cpuinfo 插件每次开机会把 `nginx.conf.bak` 还原覆盖 `nginx.conf`，代理配置会被冲掉。
 - 群晖的 systemd 是 219，`ProtectSystem=strict`、`ReadWritePaths`、`RestrictRealtime` 会被静默忽略，unit 里用的是 219 支持的写法。
+- 收尾必须先 `shutdown` 再 `close`。转发请求的线程阻塞在 `client.recv()` 上，Python 的 `close()` 不会打断其他线程的阻塞读，socket 不释放就不发 FIN，nginx 会一直等上游关闭，表现为每个请求卡到超时、整页打不开。
+- 读响应要按 `Content-Length` / `chunked` 判定结尾，不能读到 EOF 为止。上游保持连接时，等 EOF 会把请求拖到超时。
 - `/run` 是 tmpfs，重启后 socket 需重建，unit 里用 `Before=nginx.service` 保证代理先于 nginx 启动。
 - 会阻挡所有 DSM 网页 API 请求，服务异常时界面返回 502，可用 SSH 执行卸载脚本恢复。

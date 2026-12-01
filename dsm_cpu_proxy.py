@@ -315,29 +315,75 @@ def pump_client_to_upstream(client, upstream):
             pass
 
 
+def read_full_response(upstream, limit):
+    """按 HTTP 分帧读一个完整响应，不依赖上游关闭连接。
+
+    上游可能保持连接（keep-alive），若读到 EOF 才算结束，每个请求都会被
+    拖到超时，nginx worker 会全部堵住。所以这里按 Content-Length /
+    chunked 判断边界，读完即返回。
+
+    返回 (payload, complete)。complete=False 表示上游提前关闭或无长度信息。
+    """
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        data = upstream.recv(65536)
+        if not data:
+            return buf, False
+        buf += data
+        if len(buf) > limit:
+            return buf, False
+
+    i = buf.find(b"\r\n\r\n") + 4
+    head, body = buf[:i], buf[i:]
+    low = head.lower()
+
+    def more():
+        nonlocal body
+        data = upstream.recv(65536)
+        if not data:
+            return False
+        body += data
+        return True
+
+    if b"transfer-encoding: chunked" in low:
+        while not body.endswith(b"0\r\n\r\n"):
+            if not more():
+                return head + body, False
+            if len(head) + len(body) > limit:
+                return head + body, False
+        return head + body, True
+
+    m = re.search(rb"(?i)content-length:\s*(\d+)", head)
+    if m:
+        need = int(m.group(1))
+        while len(body) < need:
+            if not more():
+                return head + body, False
+            if len(head) + len(body) > limit:
+                return head + body, False
+        return head + body, True
+
+    # 无长度信息：只能读到 EOF
+    while True:
+        if not more():
+            return head + body, True
+        if len(head) + len(body) > limit:
+            return head + body, False
+
+
 def relay_upstream_to_client(upstream, client):
-    """响应方向：完整读出后改写，再发回客户端。"""
-    chunks = []
-    total = 0
-    oversized = False
+    """响应方向：读完整响应后改写，再发回客户端。"""
     try:
-        while True:
-            data = upstream.recv(262144)
-            if not data:
-                break
-            chunks.append(data)
-            total += len(data)
-            if total > MAX_RESPONSE:
-                oversized = True
-                break
+        payload, complete = read_full_response(upstream, MAX_RESPONSE)
     except (OSError, socket.timeout):
-        pass
+        return
 
-    payload = b"".join(chunks)
+    if not payload:
+        return
 
-    if oversized:
-        # 太大，直接透传，不冒险改写
-        dbg("response > %d bytes, passthrough" % MAX_RESPONSE)
+    # 没读全（超限或上游提前关闭）：已读部分原样发出，剩余边读边透传
+    if not complete:
+        dbg("response incomplete or oversized, passthrough %d bytes" % len(payload))
         try:
             client.sendall(payload)
             while True:
@@ -347,9 +393,6 @@ def relay_upstream_to_client(upstream, client):
                 client.sendall(data)
         except (OSError, socket.timeout):
             pass
-        return
-
-    if not payload:
         return
 
     out = rewrite_response(payload)
@@ -382,14 +425,20 @@ def handle(client):
     try:
         relay_upstream_to_client(upstream, client)
     finally:
-        try:
-            upstream.close()
-        except OSError:
-            pass
-        try:
-            client.close()
-        except OSError:
-            pass
+        # 必须先 shutdown 再 close。
+        # 请求方向的线程此刻阻塞在 client.recv() 上，Python 的 close()
+        # 不会打断其他线程的阻塞读，socket 不释放就不会发 FIN，
+        # nginx 会一直等上游关闭，请求挂到超时。
+        for s in (client, upstream):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        for s in (upstream, client):
+            try:
+                s.close()
+            except OSError:
+                pass
         t.join(timeout=1)
 
 
